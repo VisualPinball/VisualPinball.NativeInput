@@ -214,6 +214,12 @@ typedef enum {
 	VPE_CONTROL_AXIS_BELOW = 2
 } VpeInputControlKind;
 
+// The kinds of control a filtered capture takes. Flags.
+typedef enum {
+	VPE_CAPTURE_BUTTONS = 1,
+	VPE_CAPTURE_AXES = 2
+} VpeInputCaptureKinds;
+
 // Rows sharing an action and group form a combo. Groups are alternatives.
 typedef struct {
 	int32_t action;
@@ -278,6 +284,21 @@ VPE_API void VpeInputSetControlBindings(const VpeInputControlBinding* controls, 
 VPE_API void VpeInputStartControlCapture(int mode);
 // Returns the completed combo's size once all its controls have been released.
 VPE_API int VpeInputReadControlCapture(VpeInputControlBinding* controls, int maxControls);
+// Optional desktop extension. Starts a capture for the kinds of control in kinds (VpeInputCaptureKinds
+// flags) on the device with the stable ID deviceId, or on every device when that is null or empty. Any
+// other control never takes part in the capture, so it can't keep a wanted control out of it. Without
+// VPE_CAPTURE_BUTTONS, an axis that is also listed as a button (a gamepad trigger) is captured as the axis
+// when that button goes down.
+VPE_API void VpeInputStartFilteredControlCapture(int mode, int kinds, const char* deviceId);
+// The controls a running capture holds so far: they are captured once they have all been released.
+// Returns their number, zero when no capture is running.
+VPE_API int VpeInputReadControlCapturePending(VpeInputControlBinding* controls, int maxControls);
+// Counts the controls that became active since the last capture started and were not captured: those
+// its filter leaves out and, in combo mode, a control released on its own. A capture without
+// VPE_CAPTURE_AXES counts an axis once, as soon as it has moved a tenth of its half range from where it was
+// when the capture started. Copies the latest of them when control is non-null. Stays readable after the
+// capture ended or was cancelled.
+VPE_API int VpeInputReadControlCaptureIgnored(VpeInputControlBinding* control);
 
 // Get high-resolution timestamp in microseconds
 VPE_API int64_t VpeGetTimestampUsec(void);

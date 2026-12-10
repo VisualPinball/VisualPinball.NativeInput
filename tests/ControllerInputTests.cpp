@@ -89,7 +89,71 @@ int main() {
 	sampleButton(1, false);
 	Check(VpeInputReadControlCapture(&capturedButton, 1) == 1 && capturedButton.controlId == 1
 		&& capturedButton.kind == VPE_CONTROL_BUTTON, "Capture a new press after that button has been sampled");
+
+	// A plunger pushed onto the switch at the end of its travel moves its axis before the switch closes.
+	const auto sampleAxis = [&](float value) {
+		NativeButtons::GetState().Update(newDeviceIndex, [](const auto&) -> std::optional<bool> { return std::nullopt; },
+			[value](int, float) { return value; });
+	};
+	VpeInputControlBinding ignored{};
+	VpeInputStartControlCapture(1);
+	sampleAxis(.9f);
+	sampleButton(1, true);
+	sampleButton(1, false);
+	sampleAxis(.25f);
+	Check(VpeInputReadControlCapture(&capturedButton, 1) == 1 && capturedButton.kind == VPE_CONTROL_AXIS_ABOVE
+		&& VpeInputReadControlCaptureIgnored(&ignored) == 0, "A capture of every control keeps the one that moved first");
+	VpeInputStartFilteredControlCapture(1, VPE_CAPTURE_BUTTONS, "new-board");
+	sampleAxis(.3f);
+	Check(VpeInputReadControlCaptureIgnored(nullptr) == 0, "An axis that barely moves is not reported");
+	sampleAxis(.1f);
+	Check(VpeInputReadControlCapture(&capturedButton, 1) == 0 && VpeInputReadControlCaptureIgnored(&ignored) == 1
+		&& ignored.kind == VPE_CONTROL_AXIS_BELOW && ignored.controlId == 0 && std::strcmp(ignored.deviceId, "new-board") == 0,
+		"A button capture reports an axis pushed a little without taking it");
+	sampleAxis(.9f);
+	Check(VpeInputReadControlCaptureIgnored(nullptr) == 1, "A button capture reports a moving axis once");
+	sampleButton(1, true);
+	VpeInputControlBinding pending{};
+	Check(VpeInputReadControlCapture(&capturedButton, 1) == 0 && VpeInputReadControlCapturePending(&pending, 1) == 1
+		&& pending.kind == VPE_CONTROL_BUTTON && pending.controlId == 1, "A held button is pending until it is released");
+	sampleButton(1, false);
+	Check(VpeInputReadControlCapture(&capturedButton, 1) == 1 && capturedButton.kind == VPE_CONTROL_BUTTON
+		&& capturedButton.controlId == 1, "A button pressed after the axis moved completes the button capture");
+	Check(VpeInputReadControlCapturePending(nullptr, 0) == 0, "A completed capture holds nothing");
+	sampleAxis(.25f);
+	Check(VpeInputReadControlCaptureIgnored(nullptr) == 1, "What a capture left out stays readable after it");
+
+	const int otherDeviceIndex = 78;
+	NativeButtons::GetState().Connect(otherDeviceIndex, "other-board", {VpeInputButtonInfo{0, 0, "Button 1"}});
+	const auto sampleOther = [&](bool pressed) {
+		NativeButtons::GetState().Update(otherDeviceIndex, [&](const auto&) -> std::optional<bool> { return pressed; });
+	};
+	sampleOther(false);
+	VpeInputStartFilteredControlCapture(1, VPE_CAPTURE_BUTTONS, "new-board");
+	Check(VpeInputReadControlCaptureIgnored(nullptr) == 0, "A new capture forgets what the last one left out");
+	sampleOther(true);
+	sampleOther(false);
+	Check(VpeInputReadControlCapture(&capturedButton, 1) == 0 && VpeInputReadControlCaptureIgnored(&ignored) == 1
+		&& ignored.kind == VPE_CONTROL_BUTTON && std::strcmp(ignored.deviceId, "other-board") == 0,
+		"A capture for one device reports another device's button without taking it");
+	VpeInputStartFilteredControlCapture(1, VPE_CAPTURE_AXES, nullptr);
+	sampleButton(1, true);
+	sampleAxis(.9f);
+	sampleAxis(.25f);
+	sampleButton(1, false);
+	Check(VpeInputReadControlCapture(&capturedButton, 1) == 1 && capturedButton.kind == VPE_CONTROL_AXIS_ABOVE
+		&& VpeInputReadControlCaptureIgnored(&ignored) == 1 && ignored.kind == VPE_CONTROL_BUTTON && ignored.controlId == 1,
+		"An axis capture on any device completes while a button is held");
+	VpeInputStartFilteredControlCapture(2, VPE_CAPTURE_BUTTONS | VPE_CAPTURE_AXES, "");
+	sampleButton(1, true);
+	sampleButton(1, false);
+	Check(VpeInputReadControlCapture(&capturedButton, 1) == 0 && VpeInputReadControlCaptureIgnored(&ignored) == 1
+		&& ignored.kind == VPE_CONTROL_BUTTON && ignored.controlId == 1, "A combo capture reports a control released on its own");
+	VpeInputStartFilteredControlCapture(1, 0, nullptr);
+	Check(VpeInputReadControlCaptureIgnored(nullptr) == 1, "A capture for no kind of control does not start");
 	VpeInputStartControlCapture(0);
+	Check(VpeInputReadControlCaptureIgnored(nullptr) == 1, "Cancelling keeps what the capture left out");
+	NativeButtons::GetState().Disconnect(otherDeviceIndex);
 	NativeButtons::GetState().Disconnect(newDeviceIndex);
 
 	ControllerInput input;
@@ -176,6 +240,17 @@ int main() {
 	Check(SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN)
 		&& SDL_SetJoystickVirtualButton(pad, 0, false), "Restore the virtual gamepad to rest");
 	input.Poll(1095, true, callback, &observed);
+
+	VpeInputStartFilteredControlCapture(1, VPE_CAPTURE_AXES, gamepad.stableId);
+	// 60 % of the way: the trigger's button is down, the threshold of other axes isn't reached
+	Check(SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 6554), "Pull the trigger for an axis capture");
+	input.Poll(1096, true, callback, &observed);
+	Check(SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN), "Release the trigger of the axis capture");
+	input.Poll(1097, true, callback, &observed);
+	VpeInputControlBinding triggerAxis{};
+	Check(VpeInputReadControlCapture(&triggerAxis, 1) == 1 && triggerAxis.kind == VPE_CONTROL_AXIS_ABOVE
+		&& triggerAxis.controlId == SDL_GAMEPAD_AXIS_LEFT_TRIGGER && std::strcmp(triggerAxis.deviceId, gamepad.stableId) == 0
+		&& VpeInputReadControlCaptureIgnored(nullptr) == 0, "An axis capture takes a trigger as its axis, not as its button");
 
 	VpeInputButtonBinding bindings[] = {{VPE_INPUT_LEFT_NUDGE, rawButton.buttonId}, {VPE_INPUT_LEFT_NUDGE, padButton.buttonId}};
 	std::snprintf(bindings[0].deviceId, sizeof(bindings[0].deviceId), "%s", pinscape.stableId);

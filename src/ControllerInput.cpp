@@ -291,9 +291,11 @@ bool ControllerInput::Reconcile(int64_t timestamp) {
 		std::vector<int> axisIds;
 		for (const auto& axis : device->axes) axisIds.push_back(axis.axisId);
 		// Keep both trigger axes available to analog mappings, but capture their button representation once.
-		const std::vector<int> buttonBackedAxes = standardized
-			? std::vector<int>{SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER} : std::vector<int>{};
-		NativeButtons::GetState().Connect(device->info.deviceIndex, stableId, std::move(buttons), axisIds, buttonBackedAxes);
+		std::vector<NativeButtons::AxisButton> axisButtons;
+		if (standardized) {
+			axisButtons = {{SDL_GAMEPAD_AXIS_LEFT_TRIGGER, TriggerButtonBase}, {SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, TriggerButtonBase + 1}};
+		}
+		NativeButtons::GetState().Connect(device->info.deviceIndex, stableId, std::move(buttons), axisIds, axisButtons);
 		device->info.axisCount = static_cast<int>(device->axes.size());
 		m_devices.push_back(std::move(device));
 		changed = true;

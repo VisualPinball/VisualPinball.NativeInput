@@ -28,14 +28,21 @@ namespace NativeButtons {
 	}
 
 	void State::Connect(int deviceIndex, const std::string& stableId, std::vector<VpeInputButtonInfo> buttons,
-		const std::vector<int>& axisIds, const std::vector<int>& buttonBackedAxes) {
+		const std::vector<int>& axisIds, const std::vector<AxisButton>& axisButtons) {
 		if (buttons.empty() && axisIds.empty()) return;
 		const size_t buttonCount = buttons.size();
 		Device device{deviceIndex, stableId.substr(0, VPE_INPUT_DEVICE_ID_SIZE - 1), std::move(buttons), {},
-			std::vector<bool>(buttonCount, false), buttonCount};
+			std::vector<bool>(buttonCount, false), buttonCount, std::vector<int>(buttonCount, -1)};
 		for (int id : axisIds) {
-			const bool buttonBacked = std::find(buttonBackedAxes.begin(), buttonBackedAxes.end(), id) != buttonBackedAxes.end();
+			const bool buttonBacked = std::any_of(axisButtons.begin(), axisButtons.end(), [id](const auto& pair) {
+				return pair.axisId == id;
+			});
 			device.axes.push_back({id, buttonBacked});
+		}
+		for (size_t i = 0; i < buttonCount; ++i) {
+			for (const auto& pair : axisButtons) {
+				if (pair.buttonId == device.buttons[i].buttonId) device.buttonAxes[i] = pair.axisId;
+			}
 		}
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_devices.push_back(std::move(device));
@@ -112,12 +119,24 @@ namespace NativeButtons {
 		m_hasAxisBindings = hasAxisBindings;
 	}
 
-	void State::StartCapture(int mode) {
+	void State::StartCapture(int mode, int kinds, const char* deviceId) {
+		kinds &= VPE_CAPTURE_BUTTONS | VPE_CAPTURE_AXES;
 		std::lock_guard<std::mutex> lock(m_mutex);
-		m_captureMode = mode == 1 || mode == 2 ? mode : 0;
+		m_captureMode = (mode == 1 || mode == 2) && kinds != 0 ? mode : 0;
 		m_captureReleased = false;
 		m_capture.clear();
 		m_captureCandidates.clear();
+		// Cancelling keeps what the capture left out readable.
+		if (m_captureMode == 0) return;
+		m_captureKinds = kinds;
+		m_captureDevice = std::string(deviceId == nullptr ? "" : deviceId).substr(0, VPE_INPUT_DEVICE_ID_SIZE - 1);
+		m_captureIgnoredCount = 0;
+		for (auto& device : m_devices) {
+			for (auto& axis : device.axes) {
+				axis.captureRest = axis.value;
+				axis.captureMoved = false;
+			}
+		}
 	}
 
 	int State::ReadCapture(VpeInputControlBinding* controls, int maxControls) {
@@ -128,11 +147,36 @@ namespace NativeButtons {
 		return count;
 	}
 
+	int State::ReadPendingCapture(VpeInputControlBinding* controls, int maxControls) {
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (m_captureMode == 0) return 0;
+		const int count = static_cast<int>(m_capture.size());
+		if (controls != nullptr && maxControls > 0) std::copy_n(m_capture.begin(), std::min(count, maxControls), controls);
+		return count;
+	}
+
+	int State::ReadIgnoredCapture(VpeInputControlBinding* control) {
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (control != nullptr && m_captureIgnoredCount > 0) *control = m_captureIgnored;
+		return m_captureIgnoredCount;
+	}
+
 	void State::CaptureCandidate(const std::string& id, int kind, int controlId, float threshold) {
-		if (m_captureReleased || m_captureCandidates.size() >= 8) return;
 		VpeInputControlBinding control{0, 0, kind, controlId, threshold, {}};
 		std::snprintf(control.deviceId, sizeof(control.deviceId), "%s", id.c_str());
+		// A control the capture isn't for never takes part in it, so it can't keep a wanted one out.
+		const int kindFlag = kind == VPE_CONTROL_BUTTON ? VPE_CAPTURE_BUTTONS : VPE_CAPTURE_AXES;
+		if (!(m_captureKinds & kindFlag) || (!m_captureDevice.empty() && m_captureDevice != id)) {
+			IgnoreCapture(control);
+			return;
+		}
+		if (m_captureReleased || m_captureCandidates.size() >= 8) return;
 		m_captureCandidates.push_back(control);
+	}
+
+	void State::IgnoreCapture(const VpeInputControlBinding& control) {
+		m_captureIgnored = control;
+		if (m_captureIgnoredCount < std::numeric_limits<int>::max()) ++m_captureIgnoredCount;
 	}
 
 	void State::AdvanceCapture() {
@@ -147,6 +191,8 @@ namespace NativeButtons {
 			}
 		} else if (std::none_of(m_capture.begin(), m_capture.end(), held)) {
 			if (m_captureMode == 2 && m_capture.size() < 2) {
+				// One control is no combo: keep listening, and let the caller say what was held.
+				IgnoreCapture(m_capture.front());
 				m_capture.clear();
 				m_captureReleased = false;
 			} else {
@@ -253,6 +299,18 @@ extern "C" {
 
 	VPE_API void VpeInputStartControlCapture(int mode) {
 		NativeButtons::GetState().StartCapture(mode);
+	}
+
+	VPE_API void VpeInputStartFilteredControlCapture(int mode, int kinds, const char* deviceId) {
+		NativeButtons::GetState().StartCapture(mode, kinds, deviceId);
+	}
+
+	VPE_API int VpeInputReadControlCapturePending(VpeInputControlBinding* controls, int maxControls) {
+		return NativeButtons::GetState().ReadPendingCapture(controls, maxControls);
+	}
+
+	VPE_API int VpeInputReadControlCaptureIgnored(VpeInputControlBinding* control) {
+		return NativeButtons::GetState().ReadIgnoredCapture(control);
 	}
 
 	VPE_API int VpeInputReadControlCapture(VpeInputControlBinding* controls, int maxControls) {
